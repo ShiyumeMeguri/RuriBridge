@@ -1,11 +1,7 @@
 # -*- coding: utf-8 -*-
 """Taking Painter's rendered channels into Blender's materials.
 
-The textures are files in the document's own ``textures`` folder, written there
-by Painter's export. They ARE the textures -- nothing is copied out of a
-transport afterwards -- so an image here points at the file with a path relative
-to the document, and saving, moving the project folder or reopening tomorrow all
-find it where it is.
+The textures are copied out of the bridge generation into the document's own ``textures`` folder. Images in a saved document use paths relative to that document.
 
 The colour space is never guessed. It arrives in the record, decided by the side
 that knows the channel's format, and is applied verbatim; deriving it from a file
@@ -36,6 +32,7 @@ import re
 import bpy
 
 from ...Kernel.log import logger
+from ...Kernel import texture_payload
 from . import mesh_publish, slot_compose
 
 LOG = logger("blender.textures")
@@ -268,7 +265,7 @@ def bind_into_material(material, images_by_channel):
     return {"landed": landed, "created": created, "connected": connected}
 
 
-def ingest(generation):
+def ingest(generation, directory):
     """Take one textures record in. Returns a report per Texture Set.
 
     A Texture Set's result goes into every material painting into it. One layer
@@ -277,7 +274,7 @@ def ingest(generation):
     whole was would overwrite the whole.
     """
     payload = generation.record
-    directory = payload["directory"]
+    texture_payload.receive_maps(generation, directory)
     report = []
     for texture_set in payload["texture_sets"]:
         name = texture_set["name"]

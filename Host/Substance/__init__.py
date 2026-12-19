@@ -30,8 +30,10 @@ control block and answers what was asked.
 """
 
 import ctypes
+import hashlib
 import os
 import time
+import uuid
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -51,6 +53,7 @@ from ...Kernel import peers as peers_module
 from ...Kernel import record as record_module
 from ...Kernel import session as session_module
 from ...Kernel import topic as topic_module
+from ...Kernel import texture_payload
 
 from . import (canvas_state, guest_state, held_imports, layout_state, material_seed, mesh_ingest, paint_repair,
                project_imports, seeding, shader_state, texture_publish)
@@ -344,51 +347,52 @@ def pull_textures(texture_sets=None):
     return [request["name"] for request in requests], skipped
 
 
-def _export(directory, texture_sets, layer):
-    """Render into the folder Blender named, or the one it last said its textures live in, and
-    publish what landed."""
+def _export(texture_sets, layer, document_id=None):
+    """Render and publish without writing into a directory owned by Blender."""
     blender = blender_state()
-    target = directory or blender.get("textures_directory") or ""
-    if not target:
-        raise RuntimeError("Blender has not said where its textures live; save the "
-                           ".blend and keep it attached")
+    if blender.get("image_transport") != texture_payload.TRANSPORT:
+        raise RuntimeError("attach Blender and reload its RuriBridge plugin")
+    target = document_id or blender.get("document_id")
+    if not target or target != blender.get("document_id"):
+        raise RuntimeError("the Blender document changed; send the textures again")
     return texture_publish.publish(
-        CONNECTION.session.publisher(topic_module.TEXTURES), target,
-        texture_publish.DEFAULT_PRESET_NAME, layer=layer,
+        CONNECTION.session.publisher(topic_module.TEXTURES),
+        texture_publish.DEFAULT_PRESET_NAME, document_id=target, layer=layer,
         shaders=shaders_by_texture_set(blender.get("materials") or []),
         texture_sets=(None if texture_sets is None else
                       [substance_painter.textureset.TextureSet.from_name(name)
                        for name in texture_sets]))
 
 
-def push_materials(directory=None, texture_sets=None):
+def push_materials(texture_sets=None, *, document_id=None):
     """Push what is painted here, and the shader parameters it is painted with, into the Blender
-    materials painting it: every Texture Set, or these by name -- the textures exported into the
-    folder Blender named, and the parameters of each one's shader instance beside them. Blender's
+    materials painting it: every Texture Set, or these by name, with the parameters of
+    each one's shader instance. Blender's
     Pull Materials asks for exactly this. Returns the generation of the textures, the Texture Sets
     whose parameters went, and the ones whose could not, with why."""
     if not CONNECTION.is_open:
         raise RuntimeError("not attached to a bridge session")
     shading, bare = _shading(texture_sets)
     _say_skipped("shader parameters", bare)
-    generation = _export(directory, texture_sets, False)
+    generation = _export(texture_sets, False, document_id)
     if shading is None:
         return generation, [], bare
     CONNECTION.session.writer(topic_module.SHADING).write(shading)
     return generation, sorted(shading["by_texture_set"]), bare
 
 
-def push_layer(directory=None):
-    """Push the layer selected here, alone, into the folder Blender named: images, which Blender
-    keeps out of its materials. Blender's Pull Selected Layer asks for exactly this."""
+def push_layer(*, document_id=None):
+    """Send the selected layer as images, which Blender keeps out of its materials."""
     if not CONNECTION.is_open:
         raise RuntimeError("not attached to a bridge session")
-    return _export(directory, None, True)
+    return _export(None, True, document_id)
 
 
 # -- pulling an image into the selected layer ----------------------------------------
 
 _IMPORTED = {}
+_PENDING_IMAGE = None
+_IMAGE_TIMEOUT = 30.0
 
 
 def _resource_for(path):
@@ -399,8 +403,11 @@ def _resource_for(path):
     pull what was there before without a word. One a save took out because nothing
     used it any more is imported again.
     """
-    status = os.stat(path)
-    key = (os.path.normcase(os.path.abspath(path)), status.st_mtime_ns, status.st_size)
+    digest = hashlib.sha256()
+    with open(path, "rb") as image:
+        for block in iter(lambda: image.read(1024 * 1024), b""):
+            digest.update(block)
+    key = (os.path.normcase(os.path.basename(path)), digest.digest())
     known = _IMPORTED.get(key)
     if known is not None and substance_painter.resource.Resource.retrieve(known):
         return known
@@ -415,12 +422,54 @@ def images_for_active_texture_set():
         return {}
     active = substance_painter.textureset.get_active_stack().material().name
     found = {}
-    for row in blender_state().get("materials") or []:
+    state = blender_state()
+    document_id = state.get("document_id")
+    for row in state.get("materials") or []:
         if row.get("texture_set") != active:
             continue
-        for slot, path in sorted((row.get("images") or {}).items()):
-            found["{0} / {1}".format(row["name"], slot)] = path
+        for slot in sorted(row.get("images") or {}):
+            found["{0} / {1}".format(row["name"], slot)] = (row["name"], slot, active, document_id)
     return found
+
+
+def _image_target():
+    stack = substance_painter.textureset.get_active_stack()
+    nodes = substance_painter.layerstack.get_selected_nodes(stack)
+    return (stack.material().name, stack.name(), tuple(sorted(node.uid() for node in nodes)))
+
+
+def _request_image(choice, as_mask):
+    global _PENDING_IMAGE
+    if blender_state().get("image_transport") != texture_payload.TRANSPORT:
+        raise RuntimeError("attach Blender and reload its RuriBridge plugin")
+    material, slot, texture_set, document_id = choice
+    target = _image_target()
+    if target[0] != texture_set:
+        raise RuntimeError("the active Texture Set changed; select the image again")
+    request_id = uuid.uuid4().hex
+    _ask(record_module.ASK_FOR_IMAGE, request_id=request_id, material=material,
+         slot=slot, texture_set=texture_set, document_id=document_id)
+    _PENDING_IMAGE = (request_id, target, as_mask, time.monotonic() + _IMAGE_TIMEOUT)
+
+
+def _take_image(generation):
+    global _PENDING_IMAGE
+    reply = generation.record
+    pending = _PENDING_IMAGE
+    if (pending is None or reply.get("request_id") != pending[0]
+            or reply.get("source") != BLENDER.name):
+        return None
+    _PENDING_IMAGE = None
+    if time.monotonic() >= pending[3]:
+        return "image request expired; pull again"
+    if reply.get("error"):
+        return "could not pull: " + reply["error"]
+    if not substance_painter.project.is_open() or _image_target() != pending[1]:
+        return "the layer selection changed; pull the image again"
+    filename = reply["file"]
+    if len(texture_payload.relative_file(filename).parts) != 1:
+        raise RuntimeError("invalid Blender image filename")
+    return pull_into_selected_layer(str(texture_payload.stage_file(generation, filename)), pending[2])
 
 
 def _selection(stack):
@@ -667,6 +716,9 @@ class RuriBridgePanel(QtWidgets.QWidget):
         current = self.image_box.currentText()
         labels = sorted(images)
         if labels == [self.image_box.itemText(index) for index in range(self.image_box.count())]:
+            for index, label in enumerate(labels):
+                if self.image_box.itemData(index) != images[label]:
+                    self.image_box.setItemData(index, images[label])
             return
         self.image_box.clear()
         for label in labels:
@@ -735,12 +787,13 @@ class RuriBridgePanel(QtWidgets.QWidget):
         self.set_status("pushed the selected layer to Blender")
 
     def _pull_image(self, as_mask):
-        path = self.image_box.currentData()
-        if not path:
+        choice = self.image_box.currentData()
+        if not choice:
             self.set_status("no Blender image to pull for this Texture Set")
             return
         try:
-            self.set_status(pull_into_selected_layer(path, as_mask))
+            _request_image(choice, as_mask)
+            self.set_status("waiting for Blender to send the image")
         except Exception as error:
             self.set_status("could not pull: {0}".format(error))
 
@@ -879,6 +932,11 @@ def _handle(topic, generation):
             mesh_ingest.describe_scene(generation)))
         return True
     if topic is topic_module.INPUTS:
+        if generation.kind == record_module.IMAGE_ANSWER:
+            line = _take_image(generation)
+            if line:
+                _panel.set_status(line)
+            return False
         if not substance_painter.project.is_open():
             _panel.set_status("textures arrived from Blender and no project is open")
             return False
@@ -892,12 +950,12 @@ def _handle(topic, generation):
         record = generation.record
         if asked == record_module.ASK_FOR_MATERIALS:
             _generation, _shaded, bare = push_materials(
-                directory=record["directory"], texture_sets=record["texture_sets"])
+                texture_sets=record["texture_sets"], document_id=record["document_id"])
             _panel.set_status(_with_skipped("pushed the materials of {0} to Blender".format(
                 _named(_texture_sets(record["texture_sets"]))), bare))
             return False
         if asked == record_module.ASK_FOR_LAYER:
-            push_layer(directory=record["directory"])
+            push_layer(document_id=record["document_id"])
             _panel.set_status("pushed the selected layer to Blender")
             return False
         if asked == record_module.ASK_FOR_SHADING:
@@ -960,8 +1018,8 @@ def pump():
         try:
             became_busy = _handle(endpoint.topic, generation)
         except Exception as error:
-            LOG.error("%s generation %d from %s failed and is being skipped: %s",
-                      endpoint.topic.key, generation.number, endpoint.peer, error)
+            LOG.exception("%s generation %d from %s failed and is being skipped: %s",
+                          endpoint.topic.key, generation.number, endpoint.peer, error)
             _panel.set_status(str(error))
             became_busy = False
         endpoint.reader.acknowledge(generation)
@@ -970,7 +1028,12 @@ def pump():
 
 
 def _on_timer():
+    global _PENDING_IMAGE
     try:
+        if _PENDING_IMAGE is not None and time.monotonic() >= _PENDING_IMAGE[3]:
+            _PENDING_IMAGE = None
+            if _panel is not None:
+                _panel.set_status("Blender did not send the image in time; check the connection")
         project_imports.settle_due(project_is_locked)
         if seeding.running() and not substance_painter.project.is_busy():
             _panel.set_status(seeding.advance(project_is_locked))
@@ -997,6 +1060,8 @@ def _on_timer():
 
 
 def _on_project_ready(_event):
+    global _PENDING_IMAGE
+    _PENDING_IMAGE = None
     _IMPORTED.clear()
     project_imports.forget()
     canvas_state.conceal_soon()
@@ -1009,6 +1074,8 @@ def _on_project_changed(_event):
 
 
 def _on_project_closed(_event):
+    global _PENDING_IMAGE
+    _PENDING_IMAGE = None
     seeding.cancel()
     held_imports.release()
     project_imports.forget()

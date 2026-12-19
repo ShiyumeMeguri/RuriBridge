@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Rendering Painter's channels into the Blender document's textures folder.
+"""Rendering Painter's channels into a bridge generation.
 
 Which maps exist and which channels feed them is not a table kept here: it comes
 from a Painter export preset via ``list_output_maps``, which is Painter's own
@@ -8,9 +8,8 @@ map -- the file format and the bit depth -- and it derives both from the format
 of the channels that map reads, so a 16-bit channel is never quietly written out
 as 8-bit.
 
-The files land in the folder the Blender document names, under names made from
-the Texture Set and the map. They are the textures from then on: written once,
-read in place, and found again tomorrow.
+The generation carries the files under names made from the Texture Set and map.
+Blender decides where to keep its durable copies.
 
 Colour space is settled from ``ChannelFormat``, whose documented storage column
 is the one place Painter says whether a channel is held sRGB-encoded or linear.
@@ -28,6 +27,7 @@ import substance_painter.project
 import substance_painter.textureset
 
 from ...Kernel import record as record_module
+from ...Kernel import texture_payload
 from ...Kernel.log import logger
 
 from . import canvas_state, guest_state, layout_state, material_seed, mesh_ingest, project_facts, shader_state, slot_recipe
@@ -334,9 +334,15 @@ def _attach_recipes(entry, shader, manifests, stack):
         entry["slots_refused"] = refused
 
 
-def publish(publisher, directory, preset_name=DEFAULT_PRESET_NAME, layer=False, shaders=None,
+def publish(publisher, preset_name=DEFAULT_PRESET_NAME, *, document_id, layer=False, shaders=None,
             texture_sets=None):
-    """Export into the document's textures folder and say what landed where.
+    """Publish Painter's rendered maps as files owned by this generation."""
+    with publisher.staging() as stage:
+        return _publish(stage, preset_name, document_id, layer, shaders, texture_sets)
+
+
+def _publish(stage, preset_name, document_id, layer, shaders, texture_sets):
+    """Export into the bridge generation and report relative filenames.
 
     With ``layer`` set, only the layer selected in Painter is rendered: its
     Texture Set alone, every other layer hidden for the length of the export, the
@@ -349,10 +355,8 @@ def publish(publisher, directory, preset_name=DEFAULT_PRESET_NAME, layer=False, 
     """
     if not substance_painter.project.is_open():
         raise TexturePublishError("no project is open")
-    if not directory:
-        raise TexturePublishError("Blender has not said where its textures live; "
-                                  "save the .blend and attach it")
-    os.makedirs(directory, exist_ok=True)
+    directory = stage.path(texture_payload.MAPS)
+    directory.mkdir()
     if layer:
         stack, chosen = _selected_layers()
         texture_sets = [stack.material()]
@@ -380,6 +384,9 @@ def publish(publisher, directory, preset_name=DEFAULT_PRESET_NAME, layer=False, 
             continue
         texture_set, stack, planned = entry
         by_key, unmatched = _attribute(paths, planned, directory)
+        for files in by_key.values():
+            for name in files:
+                texture_payload.stage_file(stage, texture_payload.MAPS + "/" + name)
         for path in unmatched:
             LOG.warning("exported file %s matched no planned map", path)
         maps = []
@@ -408,10 +415,11 @@ def publish(publisher, directory, preset_name=DEFAULT_PRESET_NAME, layer=False, 
         if shader is not None and not layer:
             _attach_recipes(entry, shader, manifests, stack)
         exported.append(entry)
-    if not exported:
+    if not any(entry["maps"] for entry in exported):
         raise TexturePublishError("the export wrote nothing: {0}".format(result.message))
-    return publisher.publish_record(record_module.textures(
-        "Substance", substance_painter.project.file_path(), directory, exported))
+    record = record_module.textures("Substance", exported)
+    record.update(transport=texture_payload.TRANSPORT, document_id=document_id)
+    return stage.publish(record)
 
 
 def rename(renames):

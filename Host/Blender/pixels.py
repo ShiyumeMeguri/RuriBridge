@@ -36,6 +36,14 @@ def read(path, size=None):
         bpy.data.images.remove(image)
 
 
+def held_values(image):
+    """Read current Blender pixels without asking for their original file."""
+    width, height = image.size
+    values = numpy.empty(len(image.pixels), dtype=numpy.float32)
+    image.pixels.foreach_get(values)
+    return values.reshape(height, width, -1), bool(image.is_float)
+
+
 def file_of(image):
     """The file an image datablock reads, or empty when it reads none."""
     if image is None or image.packed_file is not None or not image.filepath:

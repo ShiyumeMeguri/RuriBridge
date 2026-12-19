@@ -44,6 +44,8 @@ ASK_FOR_SHADING = "shading"
 #: "Cut these lanes out of your materials' textures": answered by the application
 #: whose materials hold the textures, on the inputs topic.
 ASK_FOR_INPUTS = "inputs"
+ASK_FOR_IMAGE = "image"
+IMAGE_ANSWER = "image_answer"
 #: "Stand these Texture Sets up from my materials' textures": answered by the
 #: application with Texture Sets, which knows what its shader reads and asks for
 #: exactly that.
@@ -261,14 +263,17 @@ def request(source, asked_for, **details):
     return record
 
 
-def textures(source, document, directory, texture_sets):
-    """Rendered channels: which files, in which folder, and how to read them.
+def image_answer(source, request_id, filename="", error=""):
+    record = _base(IMAGE_ANSWER, source)
+    record.update(request_id=request_id, file=filename, error=error)
+    return record
 
-    ``directory`` is a real folder beside the document the textures belong to,
-    not a transport generation: they are the textures, and a file that has to be
-    found again tomorrow cannot live somewhere that is recycled. Each map carries
-    its own colour space because that is a fact about the texture, decided by the
-    side that knows the channel's format.
+
+def textures(source, texture_sets):
+    """Rendered channels stored in the generation's maps folder.
+
+    Filenames are relative to that folder. The receiving application decides
+    where its own copies live. Each map carries its own colour space.
 
     A Texture Set whose materials run a generated shader the texturing side holds
     the same generation of also carries ``slots``: for each texture that shader
@@ -278,8 +283,6 @@ def textures(source, document, directory, texture_sets):
     """
     record = _base("tex", source)
     record.update({
-        "document": document,
-        "directory": str(directory),
         "texture_sets": texture_sets,
     })
     return record

@@ -609,3 +609,12 @@ python -m RuriBridge.Kernel.cli pull-materials --blender <blender.exe> --blend <
 
 - UDIM 摄取按 Blender 的 `<UDIM>` 平铺图实现了,但没有 UDIM 工程可跑,未实测。
 - Windows only,这是机制本身决定的(Win32 文件属性与映射语义)。
+
+### Blender ↔ Painter 贴图传输
+
+两端更新插件后，贴图通过桥接会话携带文件内容，不再读取对方机器上的源文件路径。
+Painter 的 **Pull Into Selected Layer** 优先取 Blender 内嵌的贴图，也支持 Blender
+仍持有像素的贴图；源文件和内存像素都不存在时，先在 Blender 重新链接或打包该贴图。
+该按钮处理单张静态图；UDIM 请使用整组贴图流程。Painter 推回的贴图由 Blender 写入
+自己的贴图目录；未保存的工程暂存于本机 RuriBridge 的 UnsavedTextures 缓存。
+更新后需要在两端重新加载插件。

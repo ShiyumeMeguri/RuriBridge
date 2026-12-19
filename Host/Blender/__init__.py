@@ -44,6 +44,8 @@ This is the only place in the package allowed to import ``bpy``.
 import importlib
 import os
 import sys
+import tempfile
+import uuid
 
 import bpy
 
@@ -57,9 +59,10 @@ from ...Kernel import record as record_module
 from ...Kernel import session as session_module
 from ...Kernel import summon as summon_module
 from ...Kernel import topic as topic_module
+from ...Kernel import texture_payload
 from ...Spp import fbx
 
-from . import (chart_resample, face_ledger, glb_ingest, guest_carry, layout_retarget,
+from . import (chart_resample, face_ledger, glb_ingest, guest_carry, image_payload, layout_retarget,
                layout_triangles, layouts, material_inputs, material_relayout, mesh_publish, pixels,
                shader_ingest, slot_compose, surface_crossing, texture_ingest)
 
@@ -67,7 +70,7 @@ from . import (chart_resample, face_ledger, glb_ingest, guest_carry, layout_reta
 # would clear the binding while everything that already imported it kept the old
 # module object -- "no application is bound", from the next call on.
 for _module in (arena_module, record_module, topic_module, session_module, layout_module,
-                glb_ingest, fbx, layouts, face_ledger, mesh_publish, pixels, slot_compose,
+                glb_ingest, image_payload, texture_payload, fbx, layouts, face_ledger, mesh_publish, pixels, slot_compose,
                 texture_ingest, material_inputs, shader_ingest, chart_resample, layout_triangles,
                 material_relayout, surface_crossing, layout_retarget, guest_carry):
     importlib.reload(_module)
@@ -75,6 +78,8 @@ for _module in (arena_module, record_module, topic_module, session_module, layou
 LOG = log_module.logger("blender")
 
 POLL_SECONDS = 0.25
+_document_id = uuid.uuid4().hex
+_unsaved_textures = None
 #: Ticks between looks at whether this document's materials changed. The look is
 #: a walk over the visible objects' slots, and the table it feeds is read by a
 #: person: once a second is plenty.
@@ -211,15 +216,19 @@ def images_of(material):
     group = material.get(group_name) if group_name else None
     if group is not None:
         for slot, image in dict(group).items():
-            path = _image_path(image) if isinstance(image, bpy.types.Image) else ""
-            if path:
-                found[slot] = path
+            if isinstance(image, bpy.types.Image) and image.source in {"FILE", "GENERATED"}:
+                found[slot] = image
     elif material.node_tree is not None:
         for node in material.node_tree.nodes:
             if node.type == "TEX_IMAGE" and node.image is not None:
-                path = _image_path(node.image)
-                if path:
-                    found[node.label or node.image.name] = path
+                if node.image.source in {"FILE", "GENERATED"}:
+                    label = node.label or node.image.name
+                    slot = label if label not in found else node.name
+                    index = 2
+                    while slot in found:
+                        slot = "{0} ({1})".format(label, index)
+                        index += 1
+                    found[slot] = node.image
     return found
 
 
@@ -233,7 +242,7 @@ def material_rows(objects):
             "name": name,
             "texture_set": mesh_publish.texture_set_of(material),
             "objects": sorted(entry.name for entry in wearing),
-            "images": images_of(material),
+            "images": {slot: image.name for slot, image in images_of(material).items()},
             "shader": shader,
             "identity": identity,
         })
@@ -243,9 +252,11 @@ def material_rows(objects):
 def presence_record():
     """What this side states to the others: the materials that paint into a Texture Set -- one kept
     out is nothing Painter is told of."""
-    return record_module.presence(
+    state = record_module.presence(
         HOST.name, bpy.data.filepath, materials=[row for row in _view["materials"] if row["texture_set"]],
-        textures_directory=textures_directory(), interpreter=sys.executable)
+        interpreter=sys.executable)
+    state.update(image_transport=texture_payload.TRANSPORT, document_id=_document_id)
+    return state
 
 
 def refresh_view(force=False):
@@ -254,7 +265,8 @@ def refresh_view(force=False):
     rows = material_rows(objects)
     bare = mesh_publish.bare_objects(objects)
     fingerprint = (bpy.data.filepath, textures_directory(),
-                   tuple((row["name"], row["texture_set"], row["identity"]) for row in rows),
+                   tuple((row["name"], row["texture_set"], row["identity"], tuple(sorted(row["images"].items())))
+                         for row in rows),
                    tuple(bare))
     _view["materials"] = rows
     _view["bare"] = bare
@@ -442,14 +454,6 @@ def push_shader(context, texture_sets=None):
     return rows, skipped
 
 
-def _textures_folder():
-    directory = textures_directory()
-    if not directory:
-        raise RuntimeError("this .blend has never been saved, so it has no textures folder "
-                           "beside it for Painter to write into")
-    return directory
-
-
 def _ask(what, **details):
     if not CONNECTION.is_open:
         raise RuntimeError("not attached to a bridge session")
@@ -468,13 +472,12 @@ def pull_materials(texture_sets=None):
     """Pull what is painted in Painter, and the shader parameters it is painted with, into the
     materials here: every Texture Set, or these -- the textures rendered into this document's
     textures folder, the parameters beside them. Painter's Push Materials does exactly this."""
-    return _ask(record_module.ASK_FOR_MATERIALS, directory=_textures_folder(),
-                texture_sets=texture_sets)
+    return _ask(record_module.ASK_FOR_MATERIALS, texture_sets=texture_sets, document_id=_document_id)
 
 
 def pull_selected_layer():
     """Ask Painter for the layer selected over there, on its own."""
-    return _ask(record_module.ASK_FOR_LAYER, directory=_textures_folder())
+    return _ask(record_module.ASK_FOR_LAYER, document_id=_document_id)
 
 
 def painter_texture_sets():
@@ -657,6 +660,43 @@ def reset_mapping(material_name):
 
 # -- what arrives -------------------------------------------------------------------------
 
+def _publish_image(request):
+    publisher = CONNECTION.session.publisher(topic_module.INPUTS)
+    request_id = request["request_id"]
+    try:
+        if request.get("document_id") != _document_id:
+            raise RuntimeError("the Blender document changed; select the image again")
+        materials = mesh_publish.worn_materials(mesh_publish.scope(bpy.context.view_layer))
+        material = materials.get(request["material"])
+        if material is None or mesh_publish.texture_set_of(material) != request["texture_set"]:
+            raise RuntimeError("that material no longer paints this Texture Set")
+        image = images_of(material).get(request["slot"])
+        if image is None:
+            raise RuntimeError("that image is no longer used by the material")
+        with publisher.staging() as stage:
+            name = image_payload.write(stage, image, _image_path(image))
+            stage.publish(record_module.image_answer(HOST.name, request_id, filename=name))
+        return "sent {0} to Painter".format(name)
+    except Exception as error:
+        LOG.warning("could not send image to Painter: %s", error)
+        publisher.publish_record(record_module.image_answer(HOST.name, request_id, error=str(error)))
+        return "could not send the image to Painter"
+
+
+def _texture_destination():
+    global _unsaved_textures
+    directory = textures_directory()
+    if directory:
+        return directory
+    if _unsaved_textures is None:
+        # Do not point an unsaved document into the retiring generation.
+        cache = os.path.join(os.getenv("LOCALAPPDATA") or os.path.expanduser("~"),
+                             "RuriBridge", "UnsavedTextures")
+        os.makedirs(cache, exist_ok=True)
+        _unsaved_textures = tempfile.mkdtemp(prefix="Painter-", dir=cache)
+    return _unsaved_textures
+
+
 def _receive(topic, generation):
     """One arrival, dispatched on the topic it arrived on."""
     if topic is topic_module.TEXTURES:
@@ -667,7 +707,11 @@ def _receive(topic, generation):
             line = guest_carry.complete(bpy.context, CONNECTION.session, generation,
                                         project_frame(bpy.context), painter_state())
         else:
-            line = texture_ingest.ingest(generation)
+            if generation.record.get("transport") != texture_payload.TRANSPORT:
+                raise RuntimeError("reload RuriBridge in Painter before transferring textures")
+            if generation.record.get("document_id") != _document_id:
+                raise RuntimeError("the Blender document changed; send the textures again")
+            line = texture_ingest.ingest(generation, _texture_destination())
         refresh_view(force=True)
         return line
     if topic is topic_module.ANIMATION:
@@ -687,6 +731,8 @@ def _receive(topic, generation):
         if asked == record_module.ASK_FOR_SHADING:
             rows, _skipped = push_shader(bpy.context, generation.record["texture_sets"])
             return "pushed the shader of {0} Texture Set(s) to Painter".format(len(rows))
+        if asked == record_module.ASK_FOR_IMAGE:
+            return _publish_image(generation.record)
         if asked == record_module.ASK_FOR_INPUTS:
             return material_inputs.bake(
                 CONNECTION.session.publisher(topic_module.INPUTS), generation.record,
@@ -797,6 +843,9 @@ def _timer():
 @bpy.app.handlers.persistent
 def _ruri_bridge_after_load(_path):
     """A different document is open: its table is a different table."""
+    global _document_id, _unsaved_textures
+    _document_id = uuid.uuid4().hex
+    _unsaved_textures = None
     _view["fingerprint"] = None
     if CONNECTION.is_open:
         refresh_view(force=True)

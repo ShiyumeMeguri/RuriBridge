@@ -21,12 +21,15 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 
 import numpy
 
 from ...Kernel import record as record_module
 from ...Kernel.log import logger
-from . import mesh_publish, pixels
+from . import image_payload, mesh_publish, pixels
 
 LOG = logger("blender.inputs")
 
@@ -74,6 +77,23 @@ def _held_images(material):
     return dict(material.get(group) or {})
 
 
+def _source_values(image):
+    if image is None or image.source not in {"FILE", "GENERATED"}:
+        raise ValueError("not a single still texture")
+    if not image.is_dirty:
+        path = pixels.file_of(image)
+        if path:
+            return pixels.read(path)
+        if image.packed_file is not None:
+            with tempfile.TemporaryDirectory(prefix="RuriBridge-image-") as directory:
+                stage = SimpleNamespace(path=lambda name: Path(directory) / name)
+                name = image_payload.write(stage, image, image.filepath)
+                return pixels.read(str(stage.path(name)))
+    if not image.has_data and len(image.pixels) == 0:
+        raise ValueError("Blender has neither the original file nor any image pixels")
+    return pixels.held_values(image)
+
+
 def bake(publisher, request, worn):
     """Answer one request: cut every asked-for input and publish them. Returns one line.
 
@@ -96,18 +116,14 @@ def bake(publisher, request, worn):
                     entry["material"])
             read = {}
             for job in entry["jobs"] if held is not None else ():
-                path = pixels.file_of(held.get(job["source"]))
-                if not path:
-                    missing[job["input"]] = "{0} holds no texture file in {1}".format(
-                        material.name, job["source"])
-                    continue
-                if path not in read:
-                    read[path] = pixels.read(path)
-                values, wide = read[path]
+                source = job["source"]
                 try:
+                    if source not in read:
+                        read[source] = _source_values(held.get(source))
+                    values, wide = read[source]
                     lanes = _laid_out(_cut(values, job))
-                except ValueError as error:
-                    missing[job["input"]] = str(error)
+                except (ValueError, RuntimeError, OSError) as error:
+                    missing[job["input"]] = "{0} / {1}: {2}".format(material.name, source, error)
                     continue
                 name = "{0}_{1}.png".format(entry["name"], job["input"])
                 encode.append((staging.path(name), lanes, job["wide"] or wide))
