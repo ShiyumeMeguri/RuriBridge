@@ -1,33 +1,5 @@
 # -*- coding: utf-8 -*-
-"""RuriBridge -- the Substance 3D Painter end.
-
-Painter is where textures are painted, so this end does these things and shows
-one table:
-
-* **Update Mesh** -- Blender sends the surface, and it is swapped in under every
-  layer the project already has; nothing else changes. A Texture Set with layers
-  that nothing in the payload paints into stops the swap instead of being dropped.
-* **Pull Shader** -- every Texture Set, or only the selected one, takes the shader of
-  the Blender material that paints it with every parameter.
-* **Pull Textures** -- every Texture Set, or only the selected one, is stood up from the
-  textures of the Blender material that paints it, where it runs the same shader.
-* **Push Materials** -- every Texture Set, or only the selected one, is exported into the
-  Blender document's own textures folder and its shader parameters are stated beside the
-  files; Blender puts both into the materials that paint it, because textures that arrive
-  without the parameters they were painted with show something nobody painted. **Push
-  Selected Layer** is Blender's Pull Selected Layer. Each is the same as its opposite
-  pressed in Blender.
-* **Pull Into Selected Layer** -- one of the images a Blender material samples
-  becomes the mask, or the reference fill, of the layer selected here. Blender has
-  no layers, so that is the only shape anything coming this way can take, and it
-  touches nothing but the selected layer.
-* **The table** says which Blender material paints into each Texture Set -- one each,
-  called alike; a material kept out in Blender is not in it. A Texture Set nothing
-  paints is bound to a material from either side, and takes its name.
-
-Nothing is sent on its own; a timer only reads a few integers out of the mapped
-control block and answers what was asked.
-"""
+"""Substance Painter bridge for Blender meshes, shaders and textures."""
 
 import ctypes
 import hashlib
@@ -55,8 +27,7 @@ from ...Kernel import session as session_module
 from ...Kernel import topic as topic_module
 from ...Kernel import texture_payload
 
-from . import (canvas_state, guest_state, held_imports, layout_state, material_seed, mesh_ingest, paint_repair,
-               project_imports, seeding, shader_state, texture_publish)
+from . import held_imports, material_seed, mesh_ingest, project_imports, seeding, shader_state, texture_publish
 
 LOG = log_module.logger("painter")
 
@@ -228,7 +199,7 @@ def selected_texture_set():
 def _texture_sets(names):
     """These Texture Sets by name, or every one this project has when none are named."""
     if names is None:
-        return sorted(one.name for one in canvas_state.held())
+        return sorted(one.name for one in mesh_ingest.texture_sets())
     return list(names)
 
 
@@ -568,9 +539,9 @@ class RuriBridgePanel(QtWidgets.QWidget):
         self.link_label.setWordWrap(True)
         layout.addWidget(self.link_label)
 
-        self.table = QtWidgets.QTableWidget(0, 4)
+        self.table = QtWidgets.QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(
-            ["Texture Set", "Layers", "Painted by (Blender)", "Drop"])
+            ["Texture Set", "Layers", "Painted by (Blender)"])
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
@@ -694,18 +665,6 @@ class RuriBridgePanel(QtWidgets.QWidget):
             box.currentTextChanged.connect(
                 lambda chosen, texture_set=entry["name"]: self._bind(texture_set, chosen))
             self.table.setCellWidget(index, 2, box)
-            if entry["layers"] and not painted:
-                drop = QtWidgets.QCheckBox()
-                drop.setToolTip("Let the next mesh swap drop this Texture Set and its "
-                                "{0} layers. Nothing is dropped unless this is "
-                                "ticked".format(entry["layers"]))
-                drop.setChecked(mesh_ingest.drop_allowed(entry["name"]))
-                drop.toggled.connect(
-                    lambda allowed, texture_set=entry["name"]:
-                    mesh_ingest.allow_dropping(texture_set, allowed))
-                self.table.setCellWidget(index, 3, drop)
-            else:
-                self.table.removeCellWidget(index, 3)
         self.table.resizeColumnsToContents()
 
     def _refresh_images(self):
@@ -850,24 +809,11 @@ def apply_shading(record):
     return "; ".join(parts)
 
 
-def _mesh_swapping():
-    """The surface is about to be swapped in: the load has its deadline from here."""
-    _mesh_deadline[0] = time.monotonic() + MESH_LOAD_DEADLINE_SECONDS
-
-
-def _mesh_repairing():
-    """The surface is in and the paint of its copies is being repaired: the load has no deadline while it is."""
-    _mesh_deadline[0] = None
-
-
-def _mesh_finished(status=None, applied=None, created=()):
+def _mesh_finished(status=None, created=()):
     _mesh_deadline[0] = None
     _presence_due[0] = True
-    canvas_state.conceal_soon()
-    if applied is None and status is not None and status != str(substance_painter.project.ReloadMeshStatus.SUCCESS):
-        _panel.set_status(status)
-    if applied is not None and applied.relaid:
-        _follow_layouts(applied)
+    if status is not None:
+        _panel.set_status("mesh updated" if status == str(substance_painter.project.ReloadMeshStatus.SUCCESS) else status)
     if created:
         _wear_material_shaders(created)
 
@@ -891,45 +837,16 @@ def _wear_material_shaders(created):
     _panel.set_status("taking the shader of {0} from Blender, new with this mesh".format(_named(wanted)))
 
 
-def _follow_layouts(applied):
-    """After a layout change, the shader textures of the bridge's own stand-up of a
-    material are taken again from Blender, where the material's pictures were laid out
-    again with the surface: a shader reads its textures in the Texture Set's layout, and
-    Painter cannot hand over a texture's pixels to lay them out again itself. The rest of
-    the stand-up stays as it is, read through the old layout like any other fill."""
-    material_seed.follow_mesh_maps(applied.replaced)
-    stood_up = material_seed.seeded(applied.relaid)
-    if not stood_up:
-        return
-    requests, skipped = _stand_up_requests(stood_up, material_seed.SHADER_KINDS)
-    if skipped:
-        LOG.info("no shader textures to take again for %s", ", ".join(
-            "{0} ({1})".format(texture_set, why) for texture_set, why in sorted(skipped.items())))
-    if not requests:
-        return
-    _ask(record_module.ASK_FOR_INPUTS, texture_sets=requests)
-    _panel.set_status("taking the shader textures of {0} again from Blender for the new "
-                      "layout".format(_named([request["name"] for request in requests])))
-
-
 def _handle(topic, generation):
     """Apply one arrival. Returns True when Painter is now busy with it."""
     if topic is topic_module.MESH:
         _mesh_deadline[0] = time.monotonic() + MESH_LOAD_DEADLINE_SECONDS
         try:
-            what = mesh_ingest.apply(generation, DEFAULT_TEXTURE_RESOLUTION, _mesh_finished,
-                                     interpreter=blender_state().get("interpreter") or "", on_swapping=_mesh_swapping,
-                                     on_repairing=_mesh_repairing)
+            _panel.set_status("receiving " + mesh_ingest.describe_scene(generation))
+            mesh_ingest.apply(generation, DEFAULT_TEXTURE_RESOLUTION, _mesh_finished)
         except Exception:
             _mesh_deadline[0] = None
             raise
-        if what in ("repair", "attach"):
-            _mesh_deadline[0] = None
-        _panel.set_status("{0}: {1}".format(
-            {"create": "creating the project", "repair": "repairing the paint, then swapping the mesh in",
-             "attach": "putting the canvases' surfaces beside the mesh, then swapping it in"}.get(
-                what, "swapping the mesh in"),
-            mesh_ingest.describe_scene(generation)))
         return True
     if topic is topic_module.INPUTS:
         if generation.kind == record_module.IMAGE_ANSWER:
@@ -967,22 +884,6 @@ def _handle(topic, generation):
             _panel.set_status(_with_skipped(
                 "pulling the textures of {0} from Blender".format(_named(pulled)), skipped))
             return False
-        if asked == record_module.ASK_FOR_LAYOUT:
-            _panel.set_status(layout_state.answer(
-                CONNECTION.session.publisher(topic_module.TEXTURES), record["texture_set"],
-                generation.number))
-            return False
-        if asked == record_module.ASK_TO_CARRY:
-            renamed, refused = {}, ""
-            try:
-                renamed = texture_publish.rename(record["renames"])
-            except texture_publish.TexturePublishError as error:
-                refused = str(error)
-            _presence_due[0] = True
-            _panel.set_status(guest_state.answer(
-                CONNECTION.session.publisher(topic_module.TEXTURES), renamed, record["moves"], record["rehomes"],
-                set(record["emptied"]), generation.number, refused))
-            return False
     raise RuntimeError(
         "nothing here receives {0!r} yet, and the topic says this application "
         "hears it".format(topic.key))
@@ -1003,7 +904,7 @@ def pump():
                     "channel", MESH_LOAD_DEADLINE_SECONDS)
         _mesh_deadline[0] = None
     CONNECTION.session.touch()
-    if seeding.running() or paint_repair.running() or substance_painter.project.is_busy():
+    if seeding.running() or substance_painter.project.is_busy():
         return
     for endpoint, payload in CONNECTION.session.changed_state():
         if endpoint.topic is topic_module.PRESENCE:
@@ -1038,13 +939,6 @@ def _on_timer():
         if seeding.running() and not substance_painter.project.is_busy():
             _panel.set_status(seeding.advance(project_is_locked))
             _presence_due[0] = not seeding.running()
-        if paint_repair.running():
-            line = paint_repair.advance(project_is_locked)
-            if line:
-                _panel.set_status(line)
-            _presence_due[0] = not paint_repair.running()
-        if canvas_state.concealing() and not substance_painter.project.is_busy() and not paint_repair.running():
-            canvas_state.settle_concealment()
         if _presence_due[0] and not substance_painter.project.is_busy():
             _presence_due[0] = False
             publish_presence()
@@ -1064,9 +958,8 @@ def _on_project_ready(_event):
     _PENDING_IMAGE = None
     _IMPORTED.clear()
     project_imports.forget()
-    canvas_state.conceal_soon()
     made = mesh_ingest.settle_new_project()
-    _mesh_finished(created=sorted(one.name for one in canvas_state.held()) if made else ())
+    _mesh_finished(created=sorted(one.name for one in mesh_ingest.texture_sets()) if made else ())
 
 
 def _on_project_changed(_event):
@@ -1108,7 +1001,6 @@ def _rest_in_the_strip(_event=None):
 
 _EVENTS = (
     (substance_painter.event.ProjectEditionEntered, _on_project_ready),
-    (substance_painter.event.ProjectEditionEntered, paint_repair.on_project_ready),
     (substance_painter.event.ProjectClosed, _on_project_closed),
     (substance_painter.event.ProjectAboutToSave, project_imports.before_save),
     (substance_painter.event.ProjectSaved, project_imports.after_save),

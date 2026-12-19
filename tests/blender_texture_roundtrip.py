@@ -3,12 +3,15 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from contextlib import nullcontext
 import sys
 
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from RuriBridge.Host.Blender import image_payload, material_inputs, texture_ingest
+from RuriBridge.Host import Blender
+from RuriBridge.Host.Blender import image_payload, material_inputs, mesh_publish, texture_ingest
+from RuriBridge.Kernel.cli import verify_surface
 from RuriBridge.Kernel import record, texture_payload
 
 
@@ -56,3 +59,25 @@ with TemporaryDirectory() as folder:
     (root / "wire" / "maps" / map_name).unlink()
     assert (destination / map_name).read_bytes() == expected
     print("PASS: original file, packed missing source, dirty float image, and durable Blender ingest")
+
+
+with TemporaryDirectory() as folder:
+    Blender.register()
+    try:
+        root = Path(folder)
+        stage = SimpleNamespace(path=lambda name: root / name, publish=lambda record: record)
+        writer = SimpleNamespace(staging=lambda: nullcontext(stage))
+        cube = bpy.context.object
+        material = bpy.data.materials.new("My material")
+        cube.data.materials.clear()
+        cube.data.materials.append(material)
+        material[mesh_publish.TEXTURE_SET_PROPERTY] = "Existing Painter Set"
+        mesh = mesh_publish.publish(writer, [cube], record.frame(100))
+        assert mesh["uv_sets"] == 1 and not ({"layouts", "repair", "carry"} & set(mesh))
+        problems, counts = verify_surface(root / mesh["scene_file"], mesh)
+        assert not problems, problems
+        assert counts[(cube.name, "Existing Painter Set")] == len(cube.data.polygons)
+        assert not hasattr(bpy.types.Scene, "ruri_bridge_retarget")
+        print("PASS: Blender registers without removed operators and publishes a valid plain mesh")
+    finally:
+        Blender.unregister()

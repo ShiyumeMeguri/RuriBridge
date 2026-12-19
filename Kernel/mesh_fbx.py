@@ -17,9 +17,7 @@ flips which of two overlapping triangles owns a texel. A value that is already a
 The tool's FBX reader keeps a short line buffer, so arrays are written sixteen
 values to a line; one long line comes back as a scene with no meshes.
 
-``read`` is ``write``'s inverse for the files it makes, and for no others: the surface a modelling
-application sent is read back as the parts it was written from, so that other parts can be put beside them
-in one file (the canvases of a project, see ``retarget.canvas_geometry``).
+The reader is only for round-trip verification of files produced by this writer.
 """
 
 from __future__ import annotations

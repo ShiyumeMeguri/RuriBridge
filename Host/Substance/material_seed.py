@@ -46,7 +46,7 @@ import substance_painter.textureset as textureset
 
 from ...Kernel.log import logger
 
-from . import canvas_state, held_imports, layout_state, project_facts, project_imports, shader_state
+from . import held_imports, project_facts, project_imports, shader_state
 
 LOG = logger("painter.seed")
 
@@ -127,57 +127,6 @@ def _remember(seeded):
     project_facts.write(SEED_KEY, seeded)
 
 
-def layer_uids(names):
-    """The uids of the bridge's layers in these Texture Sets."""
-    return {int(state["layer"]) for name, state in _remembered().items() if name in names and state.get("layer") is not None}
-
-
-def follow(moved):
-    """Layers moved to other uids (``{uid: the uid it became}``): the bridge's layer is the one it became."""
-    seeded_now = _remembered()
-    changed = False
-    for state in seeded_now.values():
-        if state.get("layer") is not None and int(state["layer"]) in moved:
-            state["layer"] = moved[int(state["layer"])]
-            changed = True
-    if changed:
-        _remember(seeded_now)
-
-
-def seeded(names):
-    """Of these Texture Sets, the ones the bridge stood up from a Blender material."""
-    remembered = _remembered()
-    return sorted(name for name in names if name in remembered)
-
-
-def rename(renames):
-    """Texture Sets renamed, old name to new: what the bridge stood up in each follows the name."""
-    seeded_now = _remembered()
-    if set(seeded_now) & set(renames):
-        _remember({renames.get(name, name): state for name, state in seeded_now.items()})
-
-
-def follow_mesh_maps(replaced):
-    """A mesh map the bridge set and a layout change replaced with the same map laid out
-    anew stays the bridge's: its record follows, so the next delivery replaces it as it
-    would have replaced the old one. ``replaced`` is ``layout_state.Applied.replaced``."""
-    seeded_now = _remembered()
-    changed = False
-    for name, maps in replaced.items():
-        state = seeded_now.get(name)
-        if not state:
-            continue
-        known = dict(state.get("inputs") or {})
-        for key, record in known.items():
-            for old, new in maps.values():
-                if record.get("name") == old["name"] and record.get("version") == old["version"]:
-                    known[key] = {"hash": "", "name": new["name"], "version": new["version"]}
-                    changed = True
-        state["inputs"] = known
-    if changed:
-        _remember(seeded_now)
-
-
 def _is_record(identifier, record):
     """Whether a resource is the one a record says the bridge took in."""
     return (record is not None and identifier.name == record.get("name")
@@ -211,8 +160,8 @@ def _bridge_layer(stack, remembered_uid, material):
     if remembered_uid is not None:
         try:
             node = layerstack.get_node_by_uid(int(remembered_uid))
-            lives = {stack.material().name, *canvas_state.canvases_of(stack.material().name)}
-            if isinstance(node, layerstack.FillLayerNode) and node.get_texture_set().name in lives:
+            if (isinstance(node, layerstack.FillLayerNode)
+                    and node.get_texture_set().name == stack.material().name):
                 return node, False
         except ValueError:
             pass
@@ -325,8 +274,7 @@ def apply(entry, directory):
     if channels:
         layer, created = _bridge_layer(stack, state.get("layer"), entry["material"])
         # The material's textures are laid out in its current layout, which is set 0.
-        report["stack_writes"] += (int(created) + int(layout_state.read_layout(layer))
-                                   + _fill(layer, channels))
+        report["stack_writes"] += int(created) + _fill(layer, channels)
         state["layer"] = layer.uid()
         report["layer"] = layer.uid()
         report["channels"] = sorted(str(one).split(".")[-1] for one in channels)

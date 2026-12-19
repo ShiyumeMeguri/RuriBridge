@@ -30,7 +30,7 @@ from ...Kernel import record as record_module
 from ...Kernel import texture_payload
 from ...Kernel.log import logger
 
-from . import canvas_state, guest_state, layout_state, material_seed, mesh_ingest, project_facts, shader_state, slot_recipe
+from . import material_seed, mesh_ingest, shader_state, slot_recipe
 
 LOG = logger("painter.textures")
 
@@ -363,7 +363,7 @@ def _publish(stage, preset_name, document_id, layer, shaders, texture_sets):
         suffix = _safe("_".join(node.get_name() for node in chosen))
         isolation = _only_these_visible(stack, chosen)
     else:
-        texture_sets = list(canvas_state.held()
+        texture_sets = list(mesh_ingest.texture_sets()
                             if texture_sets is None else texture_sets)
         suffix = ""
         isolation = contextlib.nullcontext()
@@ -422,42 +422,6 @@ def _publish(stage, preset_name, document_id, layer, shaders, texture_sets):
     return stage.publish(record)
 
 
-def rename(renames):
-    """Rename Texture Sets, old name to new. The one edit that keeps every layer.
-
-    Done in two steps through names nobody uses, so swapping two names, or
-    renaming A to B while B is renamed away, never collides half-way. A target
-    that is already taken by a Texture Set not being renamed is refused before
-    anything moves.
-    """
-    by_name = {texture_set.name: texture_set
-               for texture_set in canvas_state.held()}
-    wanted = {old: new for old, new in renames.items() if old in by_name and old != new}
-    missing = sorted(set(renames) - set(by_name))
-    if missing:
-        LOG.warning("asked to rename Texture Sets this project does not have: %s",
-                    ", ".join(missing))
-    staying = set(by_name) - set(wanted)
-    taken = sorted(new for new in wanted.values() if new in staying)
-    if taken:
-        raise TexturePublishError(
-            "this project already has Texture Sets called {0}; rename or remove "
-            "those first".format(", ".join(taken)))
-    if len(set(wanted.values())) != len(wanted):
-        raise TexturePublishError("two Texture Sets cannot both be called the same thing")
-    for index, old in enumerate(sorted(wanted)):
-        by_name[old].name = "__ruri_rename_{0}".format(index)
-    for index, old in enumerate(sorted(wanted)):
-        by_name[old].name = wanted[old]
-    layout_state.rename(wanted)
-    guest_state.rename(wanted)
-    material_seed.rename(wanted)
-    if wanted:
-        LOG.info("renamed %s", ", ".join("{0} -> {1}".format(old, new)
-                                         for old, new in sorted(wanted.items())))
-    return wanted
-
-
 def map_names(texture_set):
     """The maps a whole export of this Texture Set writes, by name, in the preset's order:
     what a material that is not generated takes its textures from, mapped on the Blender
@@ -483,17 +447,12 @@ def _texture_set_state(texture_set):
 
 
 def current_project_state():
-    """What Painter has open: the project file, every Texture Set with its layers, its resolution
-    and the maps an export of it writes, the frame its surface lives in and the fingerprints of the
-    surface it holds."""
+    """Current project, Texture Sets, available exports and mesh frame."""
     if not substance_painter.project.is_open():
         return record_module.presence("Substance", "")
     texture_sets = [_texture_set_state(texture_set)
-                    for texture_set in canvas_state.held()]
+                    for texture_set in mesh_ingest.texture_sets()]
     return record_module.presence(
         "Substance", substance_painter.project.file_path() or "(unsaved project)",
         texture_sets=sorted(texture_sets, key=lambda entry: entry["name"]),
-        frame_of_project=mesh_ingest.project_frame(),
-        surface=project_facts.read(layout_state.SURFACE_KEY) or {},
-        guests={name: {event: entry["source"] for event, entry in events.items()}
-                for name, events in guest_state.known().items()})
+        frame_of_project=mesh_ingest.project_frame())

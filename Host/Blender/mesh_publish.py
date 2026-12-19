@@ -1,64 +1,25 @@
 # -*- coding: utf-8 -*-
-"""Turning Blender's meshes into the surface a texturing project paints on.
-
-**What crosses is the surface somebody paints on**, not the picture this
-application renders. That is the base mesh in its rest shape, with the modelling
-modifiers that make it -- a mirror, a triangulation -- and without the ones whose
-output only exists for the render: a rig's pose, and whatever geometry nodes grow
-at render time, outline shells and fur layers among them. A texturing tool given
-those paints on a posed body inside twenty copies of itself.
-
-**It lands in the project's own frame.** Painter places every 3D projection and
-re-projects every stroke relative to the frame the project's surface first came
-in, and it refuses to carry strokes onto a surface whose units or scale differ.
-So the frame is a fact of the project, stated by Painter, and the surface is
-written into it: a project the bridge starts measures in centimetres, and one that
-began as somebody else's file keeps whatever frame that file had. A surface sent
-in any other frame is, to Painter, a different object.
-
-**It is an FBX of the polygons as they are** (see ``Spp.fbx``). Painter
-triangulates on import, and the triangulation it chose is part of what a stroke or
-a selection is recorded against; handing it Blender's own triangles would be
-handing it a second opinion. UV set 0 is the one Blender renders with -- the layout
-a Texture Set is painted in; a face moved by whole tiles since it last crossed crosses at
-the tiles it lay at, the same texels of a repeating picture, where Painter's strokes made
-in its 2D view still find it -- and the sets after it are the charts the Texture
-Set's tables name (see ``layouts``): earlier layouts that content in Painter still
-reads through, and for a Texture Set holding faces whose paint lives in another
-one, the coordinates every face's paint is laid out in (``face_ledger``).
-Materials are names and nothing else, because a material description is exactly
-what an importer turns into an unasked-for layer on every new Texture Set.
-
-**Which Texture Set a material paints into** is the material itself: the Texture Set
-is called what the material is called, one each, so the texturing project holds the
-materials this document actually has. A material can be kept out, which keeps its
-faces -- and its name -- out of the texturing tool entirely. Where a face's paint
-lives is kept per face (``face_ledger``): a material renamed here finds its paint by
-its faces, and the Texture Set takes the new name with every layer.
-"""
+"""Export Blender geometry, render UVs, material names and shader parameters."""
 
 from __future__ import annotations
 
 import contextlib
-import hashlib
 
 import bpy
 import mathutils
 import numpy
 
 from ...Kernel import arena as arena_module
-from ...Kernel import layout as layout_module
 from ...Kernel import record as record_module
 from ...Kernel.log import logger
-from ...Spp import fbx
-
-from . import face_ledger, layouts
+from ...Kernel import mesh_fbx
 
 LOG = logger("blender.mesh")
 
 #: True on a material deliberately kept out of the texturing tool. A key written
 #: into .blend files, so it never changes spelling.
 KEPT_OUT_PROPERTY = "ruri_bridge_kept_out"
+TEXTURE_SET_PROPERTY = "ruri_bridge_texture_set"
 #: The custom property a generated material uses to say what its shading row
 #: is. Written by whatever generated the material; the bridge only reads it.
 SHADING_DECLARATION = "ruri_shading"
@@ -79,8 +40,8 @@ def is_kept_out(material):
 
 
 def texture_set_of(material):
-    """The Texture Set this material paints into -- its own name -- or empty when it is kept out."""
-    return "" if is_kept_out(material) else material.name
+    """Use the explicit bridge binding, otherwise use the material name."""
+    return "" if is_kept_out(material) else (material.get(TEXTURE_SET_PROPERTY) or material.name)
 
 
 def painted_by(texture_set):
@@ -268,39 +229,8 @@ def _corner_order(starts, totals):
             - numpy.repeat(offsets, totals) + numpy.repeat(starts, totals))
 
 
-def _layer_values(mesh, name, object_name, texture_set):
-    layer = mesh.uv_layers.get(name)
-    if layer is None:
-        raise RuntimeError(
-            "{0} has no UV map {1!r}, which holds a layout {2} is painted in; it was renamed "
-            "or removed after a retarget".format(object_name, name, texture_set))
-    values = numpy.empty(len(mesh.loops) * 2, dtype=numpy.float32)
-    layer.uv.foreach_get("vector", values)
-    return values.reshape(-1, 2)
-
-
-def painted_values(mesh, slot_texture_sets, render):
-    """Per corner, the coordinates the face's paint is laid out in: where the record says for a face
-    whose paint lives in another Texture Set than the one it paints into, ``render`` -- the render UV
-    per corner -- for every other."""
-    values = render.copy()
-    guest = face_ledger.guests(face_ledger.painted(mesh), face_ledger.current(mesh, slot_texture_sets))
-    if guest.any():
-        corners = guest[face_ledger.corner_faces(mesh)]
-        values[corners] = face_ledger.painted_coordinates(mesh)[corners]
-    return values
-
-
-def gather_object(object_reference, depsgraph, frame_of_project, tables, uv_set_count):
-    """Read one evaluated object into the project's frame.
-
-    ``tables`` is every Texture Set's chart table; each UV set a polygon carries is
-    read from the layer its Texture Set's table names for it. Polygons cross grouped
-    by Texture Set, in their own order within one: the order a texturing tool
-    rasterises them in, which decides what a texel two overlapping triangles share
-    holds. None when nothing of the object crosses: no faces, or every face wears a
-    material that paints into no Texture Set.
-    """
+def gather_object(object_reference, depsgraph, frame_of_project):
+    """Read one evaluated object, with its active render UV, into Painter's frame."""
     texture_sets = [texture_set_of(slot.material) if slot.material is not None else ""
                     for slot in object_reference.material_slots]
     if not texture_sets:
@@ -356,25 +286,11 @@ def gather_object(object_reference, depsgraph, frame_of_project, tables, uv_set_
             PAINTER_AXES @ normal_matrix).T
         turned /= numpy.maximum(numpy.linalg.norm(turned, axis=1, keepdims=True), 1e-30)
 
-        read = {}
-        uv_sets = [numpy.empty((len(corners), 2), dtype=numpy.float32) for _ in range(uv_set_count)]
-        corner_start = 0
-        polygon_texture_set = []
-        for index, (name, polygons) in enumerate(present):
-            span = int(totals[polygons].sum())
-            block = corners[corner_start:corner_start + span]
-            layers = layouts.layers_of(tables[name], render.name, uv_set_count)
-            if render.name not in read:
-                read[render.name] = face_ledger.crossing(mesh, texture_sets, _layer_values(
-                    mesh, render.name, object_reference.name, name))
-            for uv_set, layer_name in enumerate(layers):
-                if layer_name not in read and layer_name == face_ledger.PAINTED_UV_ATTRIBUTE:
-                    read[layer_name] = painted_values(mesh, texture_sets, read[render.name])
-                if layer_name not in read:
-                    read[layer_name] = _layer_values(mesh, layer_name, object_reference.name, name)
-                uv_sets[uv_set][corner_start:corner_start + span] = read[layer_name][block]
-            polygon_texture_set.append(numpy.full(len(polygons), index, dtype=numpy.int64))
-            corner_start += span
+        values = numpy.empty(corner_count * 2, dtype=numpy.float32)
+        render.uv.foreach_get("vector", values)
+        uv_sets = [values.reshape(-1, 2)[corners]]
+        polygon_texture_set = [numpy.full(len(polygons), index, dtype=numpy.int64)
+                               for index, (_name, polygons) in enumerate(present)]
         return SurfacePart(object_reference.name, placed.astype(numpy.float32), corner_vertex.reshape(-1),
                            turned.astype(numpy.float32), totals[ordered],
                            numpy.concatenate(polygon_texture_set),
@@ -385,17 +301,6 @@ def gather_object(object_reference, depsgraph, frame_of_project, tables, uv_set_
 
 # -- writing ---------------------------------------------------------------------
 
-def texture_set_tables(objects):
-    """Every crossing Texture Set's chart table, as the materials painting it state it."""
-    painting = {}
-    for material in worn_materials(objects).values():
-        name = texture_set_of(material)
-        if name:
-            painting.setdefault(name, []).append(material)
-    return {name: layouts.table_of_texture_set(name, materials)
-            for name, materials in sorted(painting.items())}
-
-
 def _scene_entry(part):
     counts = {name: int((part.polygon_texture_set == index).sum())
               for index, name in enumerate(part.texture_sets)}
@@ -405,110 +310,27 @@ def _scene_entry(part):
 
 
 def gather(objects, frame_of_project):
-    """Every object's paintable polygons in the project's frame, each Texture Set's UV
-    sets read from the layers its table names. Returns the parts, the tables and the
-    number of UV sets."""
-    tables = texture_set_tables(objects)
-    uv_set_count = layout_module.uv_set_count(tables.values())
+    """Gather the visible paintable geometry without writing into the Blender scene."""
     with surface_only(objects):
         depsgraph = bpy.context.evaluated_depsgraph_get()
         depsgraph.update()
-        parts = []
-        for object_reference in objects:
-            part = gather_object(object_reference, depsgraph, frame_of_project, tables,
-                                 uv_set_count)
-            if part is None:
-                LOG.info("%s has no face that paints into a Texture Set; not sent",
-                         object_reference.name)
-                continue
-            parts.append(part)
-    return parts, tables, uv_set_count
+        return [part for obj in objects
+                if (part := gather_object(obj, depsgraph, frame_of_project)) is not None]
 
 
-def layout_fingerprints(parts):
-    """Per Texture Set, a digest of the polygons it paints and their coordinates in its
-    layout (UV set 0), in the order they cross: what its mesh maps are laid out on."""
-    digests = {}
-    for part in parts:
-        offsets = numpy.concatenate(([0], numpy.cumsum(part.polygon_totals)))
-        for index, name in enumerate(part.texture_sets):
-            polygons = numpy.flatnonzero(part.polygon_texture_set == index)
-            first, last = int(polygons[0]), int(polygons[-1]) + 1
-            digest = digests.setdefault(name, hashlib.sha1())
-            digest.update(numpy.ascontiguousarray(part.polygon_totals[first:last], dtype="<i8").tobytes())
-            digest.update(numpy.ascontiguousarray(part.uv_sets[0][offsets[first]:offsets[last]],
-                                                  dtype="<f4").tobytes())
-    return {name: digest.hexdigest() for name, digest in sorted(digests.items())}
-
-
-def publish(publisher, objects, frame_of_project, files, relaid=None, guests=None, carry=None,
-            dropped=None, repair=None):
-    """Gather, write and publish the surface in the project's frame. Returns the generation.
-
-    ``files`` are the pictures the records name, ``{file name: bytes}``, written beside the
-    record. ``guests``, ``dropped`` and ``repair`` cross as they are (see ``record.mesh``); so does ``carry``,
-    but for the mesh
-    maps of each target, ``{usage: (file name, bytes)}``, which are written beside the record.
-
-    ``relaid`` is ``{Texture Set: {"chart": chart, "mesh_maps": {usage: (file name,
-    bytes)}, "fills": {uid: {"pictures": {channel: picture}, "pixels": pixels}}, "pictures": {key:
-    picture}, "restored": [uid]}}``, every picture ``{"file",
-    "hash"}`` among ``files``: mesh maps laid out in a chart that becomes a Texture Set's layout
-    with this surface, written beside it; the pictures fills lay anew -- every one of a fill
-    laying nothing but pictures, laid out in it (``pixels``), else a picture of normals turned
-    into its frames in the chart the fill reads -- and the pictures of effects laid out in it;
-    and the fills that take their own pictures back in it.
-    """
-    bare = bare_objects(objects)
-    if bare:
-        LOG.info("faces that wear no material stay out of Painter: %s", ", ".join(bare))
-    parts, tables, uv_set_count = gather(objects, frame_of_project)
+def publish(publisher, objects, frame_of_project):
+    """Publish one native Painter mesh: geometry, materials and render UVs."""
+    parts = gather(objects, frame_of_project)
     if not parts:
-        raise RuntimeError("nothing to send: no visible object has a face that paints "
-                           "into a Texture Set")
+        raise RuntimeError("nothing to send: no visible object has a paintable face")
     with publisher.staging() as staging:
         path = staging.path(record_module.SURFACE_FILE_NAME)
-        fbx.write(path, parts, ["UVSet{0}".format(index) for index in range(uv_set_count)])
+        mesh_fbx.write(path, parts, ["UVSet0"])
         arena_module.keep_in_memory(path)
-        for file_name, data in sorted(files.items()):
-            with open(staging.path(file_name), "wb") as handle:
-                handle.write(data)
-        payload = {}
-        for texture_set, entry in sorted((relaid or {}).items()):
-            files = {}
-            for usage, (file_name, data) in sorted(entry["mesh_maps"].items()):
-                with open(staging.path(file_name), "wb") as handle:
-                    handle.write(data)
-                files[usage] = {"file": file_name, "hash": hashlib.sha1(data).hexdigest()}
-            payload[texture_set] = {"chart": entry["chart"], "mesh_maps": files,
-                                    "fills": dict(entry.get("fills") or {}),
-                                    "pictures": dict(entry.get("pictures") or {}),
-                                    "restored": list(entry.get("restored") or [])}
-        carried = None
-        if carry is not None:
-            targets = {}
-            for texture_set, entry in sorted(carry["targets"].items()):
-                files = {}
-                for usage, (file_name, data) in sorted(entry["mesh_maps"].items()):
-                    with open(staging.path(file_name), "wb") as handle:
-                        handle.write(data)
-                    files[usage] = {"file": file_name, "hash": hashlib.sha1(data).hexdigest()}
-                targets[texture_set] = dict(entry, mesh_maps=files)
-            carried = dict(carry, targets=targets)
         return staging.publish(record_module.mesh(
-            source="Blender",
-            scene_file=record_module.SURFACE_FILE_NAME,
-            scene=[_scene_entry(part) for part in parts],
-            materials=texture_set_rows(objects),
-            frame_of_project=frame_of_project,
-            layouts={name: layout_module.charts_only(table) for name, table in tables.items()},
-            uv_sets=uv_set_count,
-            fingerprints=layout_fingerprints(parts),
-            relaid=payload,
-            guests=guests,
-            carry=carried,
-            dropped=dropped,
-            repair=repair))
+            source="Blender", scene_file=record_module.SURFACE_FILE_NAME,
+            scene=[_scene_entry(part) for part in parts], materials=texture_set_rows(objects),
+            frame_of_project=frame_of_project))
 
 
 # -- shading rows ------------------------------------------------------------------

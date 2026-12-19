@@ -18,7 +18,7 @@ import json
 import os
 from pathlib import Path
 
-FORMAT_VERSION = 17
+FORMAT_VERSION = 18
 
 #: What a request is asking for. The only "kind" left, because it is the only
 #: one that distinguishes something WITHIN a topic -- every other distinction is
@@ -50,23 +50,6 @@ IMAGE_ANSWER = "image_answer"
 #: application with Texture Sets, which knows what its shader reads and asks for
 #: exactly that.
 ASK_TO_TAKE_TEXTURES = "take_textures"
-#: "These Texture Sets are about to change layout: say which UV sets their content
-#: reads and hand over their mesh maps": answered by the application with Texture
-#: Sets, on the textures topic, so the side that owns the coordinates can lay the
-#: maps out again in the same step that moves the coordinates.
-ASK_FOR_LAYOUT = "layout"
-#: The shape of that answer.
-LAYOUT_ANSWER = "layout"
-#: "Call these Texture Sets by those names; faces painted in these Texture Sets now paint
-#: into those, and faces carried into one now paint into another: say how their stacks are
-#: made and hand over what their paint looks like there": answered by the application
-#: with Texture Sets, on the textures topic, so the side that moved the faces can carry
-#: their paint over in the same step that sends the surface. A rename there is the one
-#: edit that keeps every layer, and it is done before anything is described.
-ASK_TO_CARRY = "carry"
-#: The shape of that answer.
-CARRY_ANSWER = "carry"
-
 RECORD_FILE_NAME = "record.json"
 #: A rig and its performance, as the animation tools on either side read it.
 SCENE_FILE_NAME = "scene.glb"
@@ -161,80 +144,11 @@ def same_frame(first, second, tolerance=1e-9):
                for a, b in zip(first["offset"], second["offset"]))
 
 
-def mesh(source, scene_file, scene, materials, frame_of_project, layouts, uv_sets,
-         fingerprints, relaid=None, guests=None, carry=None, dropped=None, repair=None):
-    """The surface somebody paints on, in the frame of the project it is for.
-
-    ``scene`` describes what went into the file (object names, how many faces
-    paint into which Texture Set, the bounds) so the consumer can report and gate
-    without parsing it. ``materials`` are the producing side's material rows,
-    carried verbatim; each names the Texture Set it paints into, which is also the
-    material name the file carries, because a texturing tool matches its Texture
-    Sets by that name.
-
-    ``layouts`` is every Texture Set's chart table (see ``layout``), the
-    coordinates its ``uv_sets`` UV sets hold; the texturing side keeps everything
-    read through a chart reading the same coordinates. Every file a record names --
-    a mesh map, a picture -- crosses beside it as ``{"file": name, "hash": sha1}``: transport,
-    held on the far side until its project embeds what it took in. ``relaid`` carries, for a
-    Texture Set whose layout is a chart the texturing side has no mesh maps for
-    yet, those maps laid out in it: ``{Texture Set: {"chart": chart, "mesh_maps":
-    {usage: file}, "fills": {uid: {"pictures": {channel: file}, "pixels"}}, "pictures": {key:
-    file}, "restored": [uid]}}``; ``fills`` are the pictures
-    of fills laying normals, carried into the new layout's frames; ``pictures`` those of
-    effects reading a picture with no projection of their own, laid out in the new layout.
-
-    ``fingerprints`` is, per Texture Set, a digest of its polygons and their layout
-    coordinates as they cross: what its mesh maps are laid out on. The texturing side
-    keeps the one it applied and hands it back with a layout answer, so the side that
-    lays the maps out again knows they were laid out on the coordinates it holds.
-
-    ``guests`` says, for every Texture Set holding faces whose paint lives in another
-    Texture Set's stack, where they lie: ``{Texture Set: {"index": painted UV set,
-    "events": {event: {"source": source Texture Set, "mask": file}}}}`` -- the faces one
-    carry brought from one source, each mask a picture laid out in the Texture Set's
-    layout, white on them. ``carry`` comes with the surface that
-    moves faces into another Texture Set (see ``carry_answer``): ``{"request": generation,
-    "emptied": [source], "targets": {Texture Set: {"mesh_maps": {usage: file}, "channels":
-    [{"channel", "format", "label"}], "resolution": [width, height] or None, "events": {event:
-    {"source", "holder", "roots": [{"uid", "carry", "reads", "paint"}], "normals": {uid:
-    file}}}}}}`` -- the Texture Set's mesh maps with the faces moving in laid into them, beside
-    the record, the channels it takes from them, and the resolution of one this surface makes;
-    per event how each layer it lays comes along (``own``, ``instance``, ``copy`` or ``skip``),
-    whether it goes on reading the layout (``reads`` ``layout``) or reads where the faces' paint
-    is laid out (``painted``), whether it holds paint (``paint``: the strokes and polygon fills of
-    a copy that does are carried to where the faces lie once it is in), and the pictures of
-    normals of the copies' fills turned where each texel lies into the frames the faces have now,
-    in the chart the fill reads (``normals``). An event of faces that leave a source's own stack lays the
-    source's root layers; one whose faces leave the Texture Set holding their folder (``holder``,
-    empty otherwise) keeps its number and lays what lies over that folder and what it holds, and
-    the folder goes. The ``emptied`` sources keep no face and go with this surface.
-
-    ``dropped`` are Texture Sets the texturing side deletes with this surface, layers and all:
-    nothing on it paints into them, and somebody chose to let them go.
-
-    ``repair`` asks for the paint of Texture Sets to be repaired for this surface before it goes in, so
-    that what was painted lands where it was painted on the new surface: ``{"anchor": "uv" or "surface",
-    "texture_sets": [name], "passes": [name]}`` -- ``anchor`` says what stayed (``uv``: every layout, the mesh
-    changed, so the Texture Sets are given canvases; ``surface``: the mesh, the layouts changed, so their strokes and
-    polygon fills are carried to the new layouts) and ``passes`` which passes of that repair to run (``strokes``,
-    ``hits``, ``fills``), all of them when absent -- or None for a surface that changes nothing the paint depends on.
-    """
+def mesh(source, scene_file, scene, materials, frame_of_project):
+    """A surface with named materials and one render UV set."""
     record = _base("mesh", source)
-    record.update({
-        "scene_file": scene_file,
-        "scene": scene,
-        "materials": materials,
-        "frame": frame_of_project,
-        "layouts": layouts,
-        "uv_sets": int(uv_sets),
-        "fingerprints": dict(fingerprints),
-        "relaid": relaid or {},
-        "guests": guests or {},
-        "carry": carry,
-        "dropped": sorted(dropped or []),
-        "repair": repair,
-    })
+    record.update(scene_file=scene_file, scene=scene, materials=materials,
+                  frame=frame_of_project, uv_sets=1)
     return record
 
 
@@ -288,109 +202,6 @@ def textures(source, texture_sets):
     return record
 
 
-def layout_answer(source, texture_set, request, fingerprint, readers, tables, kept,
-                  mesh_maps, fills, pictures, convention, refused):
-    """A Texture Set about to change layout, as the texturing side holds it.
-
-    ``request`` is the generation of the ask it answers. ``fingerprint`` is the
-    Texture Set's from the surface the project holds (see ``mesh``), empty when the
-    surface came without one. ``readers`` are the chart-addressed fills showing the
-    Texture Set, ``{"uid", "index", "members", "following"}`` -- the UV set each reads,
-    every Texture Set showing it and those whose own mesh map it reads -- and ``tables``
-    the tables the project applies (charts only), by Texture Set. ``kept`` are the charts
-    the project holds the Texture Set's mesh maps for, from before: moving to one of them
-    takes those, so nothing is laid out again for it. ``mesh_maps`` is ``{usage: {"file": name, "kind": kind}}``
-    beside the record, each laid out in the Texture Set's current layout; ``kind``
-    says how its values follow a layout change (``tangent``, ``label`` or ``value``).
-    ``fills`` are the content laying tangent normals through a chart: ``{"uid", "name",
-    "index", "members", "untouched", "turn", "pixels", "file", "render", "pictures"}`` -- the
-    UV set it reads, the Texture Sets showing it, whether its normals are only looked at,
-    never laid out -- a substance computes them, or a tile lays them, turning its source by
-    ``turn`` degrees -- or a picture holds them, whether it lays nothing but
-    pictures and uniform colours through set 0, and its normals, laid out in that UV set: the
-    picture's own file while it is on disk (with ``reading``, a render of the picture alone),
-    else a render of them as the fill lays them, beside the record; for a fill laying nothing
-    but pictures whose other pictures are files on disk (``pixels``), ``pictures`` are those,
-    ``{"channel", "floating", "file"}`` -- ``floating`` when the channel holds values past
-    0..1;
-    ``restorable`` is the chart in which the fill's own normals, from before the bridge laid
-    them out anew, are right -- moving there gives them back instead -- or None when nothing
-    is remembered (the chart a Texture Set began in is the empty name). ``pictures`` are the pictures
-    effects read with no projection of their own, laid out in the current layout:
-    ``{"key", "name", "label", "members", "file"}``. ``convention`` names the exports
-    that tell which way the stored tangent maps point their green, how the normal channel
-    combines with the mesh map, and -- with ``fresh`` -- a picture Painter had never seen
-    and its render, when there are any. ``refused`` says why the layout cannot change, when it
-    cannot.
-    """
-    record = _base(LAYOUT_ANSWER, source)
-    record.update({
-        "texture_set": texture_set,
-        "request": int(request),
-        "fingerprint": str(fingerprint),
-        "readers": list(readers),
-        "tables": dict(tables),
-        "kept": list(kept),
-        "mesh_maps": mesh_maps,
-        "fills": list(fills),
-        "pictures": list(pictures),
-        "convention": convention,
-        "refused": refused,
-    })
-    return record
-
-
-def carry_answer(source, request, renamed, moves, rehomes, tables, texture_sets, readers, roots, normals, convention,
-                 refused):
-    """Texture Sets some faces of which are about to paint into others, as the texturing side
-    holds them, for the side that moved the faces to carry their paint over.
-
-    ``request`` is the generation of the ask it answers, ``renamed`` the Texture Sets it renamed
-    first, old name to new -- every other name in the answer is the new one -- ``moves`` the ask
-    itself, ``{target: [source]}``, and ``rehomes`` the events whose faces leave the Texture Set
-    holding their folder, ``{event: {"holder", "target", "roots", "lying", "inside"}}``:
-    the holder's root layers over the folder (``inside`` false) and the layers the folder holds
-    (``inside`` true), top first, in the shape of ``roots``; every layer lying in the folder, which
-    goes with it (``lying``); and every layer and effect the folder shows, through instances too
-    (``inside``), the fills among them reading where the faces' paint is laid out.
-    ``tables`` are the tables the project applies (charts only), by Texture Set.
-    ``texture_sets`` describes every source and target, ``{"resolution": [width, height],
-    "channels": [{"channel", "format", "label"}], "mesh_maps": {usage: {"file", "kind"}}}``,
-    each mesh map beside the record, laid out in the Texture Set's layout. ``readers`` are
-    the chart-addressed fills some source shows, ``{"uid", "index", "members", "following"}``
-    as in a layout answer. ``roots`` are, per source, its root layers top first, ``{"uid",
-    "name", "shows", "home", "paint", "seed", "group", "coverage"}``: the layer it shows (an
-    instance's source, itself otherwise) and the Texture Set that layer belongs to, whether
-    anything under it holds paint, whether it is the bridge's own layer of the source's
-    Blender material, whether it is a folder, and -- for one that would have to be copied --
-    pictures of where it covers the source, ``{"mask": file or "", "channels": {channel:
-    file}}``, each holding the coverage as alpha (a mask as its value). ``normals`` is, per
-    source, every fill it shows laying tangent
-    normals through a chart, in the shape of a layout answer's ``fills``, each with the root
-    layer it lies under (``root``): Painter reads such normals in the frames of set 0, so on
-    islands that turn they point elsewhere unless their picture is turned. ``convention`` is,
-    per source whose tangent maps, paint or fills lay normals, the exports telling which way
-    they point their green, as in a layout answer, one of them with how Painter reads a
-    picture it has never seen (``fresh``) when a fill lays normals from a picture.
-    ``refused`` says why nothing can be carried, when nothing can.
-    """
-    record = _base(CARRY_ANSWER, source)
-    record.update({
-        "request": int(request),
-        "renamed": dict(renamed),
-        "moves": {target: list(sources) for target, sources in dict(moves).items()},
-        "rehomes": dict(rehomes),
-        "tables": dict(tables),
-        "texture_sets": dict(texture_sets),
-        "readers": list(readers),
-        "roots": dict(roots),
-        "normals": dict(normals),
-        "convention": dict(convention),
-        "refused": refused,
-    })
-    return record
-
-
 def inputs(source, texture_sets):
     """A material's own textures, cut into the inputs a texturing tool's shader reads.
 
@@ -404,40 +215,11 @@ def inputs(source, texture_sets):
     return record
 
 
-def presence(source, document, texture_sets=(), materials=(), textures_directory="",
-             frame_of_project=None, surface=None, guests=None, interpreter=""):
-    """What this application has open, stated by the application itself.
-
-    Everybody publishes it and everybody reads everybody else's, which is how a
-    side stops guessing whether the other one is there and what it is holding.
-    A texturing tool fills ``texture_sets`` -- each with its layer count, its
-    resolution and the maps a whole export of it writes, or why it cannot say --
-    the frame its project's surface lives in -- None for a project the bridge did not
-    start and nobody has measured -- ``surface``, per Texture Set the fingerprint
-    of the surface it holds (see ``mesh``), which is how the side that sent a surface
-    learns it went in, and ``guests``, per Texture Set the events whose carried paint
-    it holds, each with the Texture Set the paint came from -- the one record of where a
-    carried event's folder lives; a modelling tool fills ``materials`` -- the ones that
-    paint into a Texture Set, and nothing of one kept out -- and says where the
-    textures of its document live. A material row names the generated shader the material runs
-    and that shader's identity, empty for a material nobody generated.
-    ``document`` is empty when nothing is open, which is an answer and not a
-    missing one. ``interpreter`` is the Python interpreter the application runs, for the
-    others to run in a process of their own what needs a library theirs does not have; empty
-    for an application whose interpreter nobody else can start.
-    """
+def presence(source, document, texture_sets=(), materials=(), frame_of_project=None):
+    """Current document, materials, Texture Sets and native mesh frame."""
     record = _base("here", source)
-    record.update({
-        "interpreter": interpreter or "",
-        "document": document or "",
-        "texture_sets": list(texture_sets),
-        "materials": list(materials),
-        "textures_directory": textures_directory or "",
-        "frame": frame_of_project,
-        "surface": dict(surface or {}),
-        "guests": {name: {str(event): str(origin) for event, origin in dict(events).items()}
-                   for name, events in dict(guests or {}).items()},
-    })
+    record.update(document=document or "", texture_sets=list(texture_sets),
+                  materials=list(materials), frame=frame_of_project)
     return record
 
 

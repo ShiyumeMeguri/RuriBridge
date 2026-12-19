@@ -34,6 +34,7 @@ from . import counterpart as counterpart_module
 from . import peers as peers_module
 from . import record as record_module
 from . import topic as topic_module
+from . import texture_payload
 
 LOG = log_module.logger("cli")
 
@@ -298,22 +299,21 @@ def command_textures(arguments):
         if payload.get("kind") != "tex":
             print("newest generation is {0}, not textures".format(payload.get("kind")))
             return 1
-        maps_directory = Path(payload["directory"])
+        maps_directory = directory / texture_payload.MAPS
         for texture_set in payload["texture_sets"]:
             print("{0} {1}".format(texture_set["name"], texture_set["resolution"]))
             for entry in texture_set["maps"]:
                 for name in entry["files"]:
-                    full = maps_directory / name
+                    full = texture_payload.inside(maps_directory, name)
                     size = full.stat().st_size if full.exists() else -1
                     print("  {0:<24} {1:<5} {2:<4} {3:<16} {4} bytes".format(
                         entry["channel"], entry["file_format"], entry["bit_depth"],
                         entry["color_space"], size))
         if arguments.into:
             target = Path(arguments.into)
-            target.mkdir(parents=True, exist_ok=True)
-            for source in maps_directory.rglob("*"):
-                if source.is_file():
-                    shutil.copy2(source, target / source.name)
+            from .channel import Generation
+            generation = Generation(topic_module.TEXTURES.key, state.generation, directory, payload)
+            texture_payload.receive_maps(generation, target)
             print("copied to {0}".format(target))
     return 0
 
@@ -374,8 +374,7 @@ def _body(*lines):
 
 
 def command_publish_mesh(arguments):
-    lines = ["generation = module.send_mesh(bpy.context)",
-             "print({0!r}, 'published', generation.number)".format(MARKER)]
+    lines = ["print({0!r}, module.send_mesh(bpy.context))".format(MARKER)]
     if arguments.then_pull_materials:
         lines += ["generation = module.pull_materials()",
                   "print({0!r}, 'requested', generation.number)".format(MARKER)]
